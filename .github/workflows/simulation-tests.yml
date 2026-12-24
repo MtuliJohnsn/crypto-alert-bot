@@ -1,0 +1,19 @@
+name: Simulation tests
+on:
+  pull_request:
+    paths:
+      - '**.py'
+      - '.github/workflows/simulation-tests.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TRADING_MODE: simulation
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run simulation-only tests
+        run: python3 -m unittest discover -v
