@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request
-from verify_robinhood import ReadOnlyClient, ACCOUNTS, QUOTES, ORIGIN, report, NoRedirect, select_local_account, check_quotes
+from verify_robinhood import ReadOnlyClient, ACCOUNTS, QUOTES, ORIGIN, report, NoRedirect, select_local_account, check_quotes, SINGLE_QUOTES, PAIRS
 
 class Response(io.BytesIO):
     status=200
@@ -104,6 +104,36 @@ class VerifyTests(unittest.TestCase):
             report(c,quote_attempts=3,pause=pause)
         self.assertEqual([x.args[0] for x in c.get.call_args_list],[ACCOUNTS,QUOTES,QUOTES,QUOTES])
         self.assertEqual(pause.call_count,2)
+    def test_individual_fallback_rejects_crossed_and_summarizes(self):
+        c=Mock()
+        account={"results":[{"status":"active","buying_power":"20","buying_power_currency":"USD"}]}
+        bad=lambda p:{"symbol":p,"bid":101,"ask":100}
+        good=lambda p:{"symbol":p,"bid":99,"ask":100}
+        c.get.side_effect=[account,{"results":[bad(PAIRS[0]),bad(PAIRS[1]),good(PAIRS[2])]},
+                           {"results":[bad(PAIRS[0])]},{"results":[bad(PAIRS[1])]},{"results":[good(PAIRS[2])]}]
+        progress=[]
+        with self.assertRaisesRegex(ValueError,"Unavailable: BTC-USD, ETH-USD"):
+            report(c,progress.append,individual_fallback=True)
+        self.assertIn("SUMMARY: 1/3 individual quotes validated.",progress)
+        self.assertEqual([x.args[0] for x in c.get.call_args_list],
+                         [ACCOUNTS,QUOTES,*SINGLE_QUOTES.values()])
+    def test_individual_fallback_can_validate_all_three(self):
+        c=Mock()
+        account={"results":[{"status":"active","buying_power":"20","buying_power_currency":"USD"}]}
+        good=lambda p:{"symbol":p,"bid":99,"ask":100}
+        c.get.side_effect=[account,{"results":[]}]+[{"results":[good(p)]} for p in PAIRS]
+        self.assertEqual(report(c,individual_fallback=True),(True,3))
+    def test_single_quote_endpoint_get_only(self):
+        opener=Mock()
+        opener.open.return_value=response({"results":[]})
+        c=ReadOnlyClient("fake",Mock(return_value=b"signature"),opener)
+        path=SINGLE_QUOTES["SOL-USD"]
+        c.get(path)
+        req=opener.open.call_args.args[0]
+        self.assertEqual(req.get_method(),"GET")
+        self.assertEqual(req.full_url,ORIGIN+path)
+        self.assertIsNone(req.data)
+        with self.assertRaises(ValueError): c.get(path+"&extra=1")
     def test_order_endpoint_blocked(self):
         signer,opener=Mock(),Mock()
         c=ReadOnlyClient("fake",signer,opener)
