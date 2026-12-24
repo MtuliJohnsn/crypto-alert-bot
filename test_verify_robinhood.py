@@ -1,10 +1,10 @@
 import io
 import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request
-from verify_robinhood import ReadOnlyClient, ACCOUNTS, QUOTES, ORIGIN, report, NoRedirect
+from verify_robinhood import ReadOnlyClient, ACCOUNTS, QUOTES, ORIGIN, report, NoRedirect, select_local_account
 
 class Response(io.BytesIO):
     status=200
@@ -31,7 +31,7 @@ class VerifyTests(unittest.TestCase):
         c.get.return_value={"results":[{"account_number":"private-identifier",
                                         "status":"inactive","buying_power":"12345"}]}
         progress=[]
-        with self.assertRaisesRegex(ValueError,"Expected exactly one active USD"):
+        with self.assertRaisesRegex(ValueError,"No active USD crypto account"):
             report(c,progress.append)
         self.assertIn("PASS: Account endpoint returned HTTP 200.",progress)
         self.assertNotIn("private-identifier"," ".join(progress))
@@ -43,6 +43,39 @@ class VerifyTests(unittest.TestCase):
                            {"results":[{"symbol":"BTC-USD","bid":99,"ask":100}]}]
         with self.assertRaisesRegex(ValueError,"Missing requested quotes: ETH-USD, SOL-USD"):
             report(c)
+    def test_multi_account_requires_explicit_selection(self):
+        c=Mock()
+        c.get.return_value={"results":[{"status":"active","buying_power":"20","buying_power_currency":"USD"},
+                                       {"status":"active","buying_power":"0","buying_power_currency":"USD"}]}
+        with self.assertRaisesRegex(ValueError,"explicit selection"):
+            report(c)
+        c.get.assert_called_once_with(ACCOUNTS)
+    def test_multi_account_selects_only_chosen_balance(self):
+        c=Mock()
+        c.get.side_effect=[{"results":[{"status":"active","buying_power":"20","buying_power_currency":"USD"},
+                                       {"status":"active","buying_power":"0","buying_power_currency":"USD"}]},
+                           {"results":[{"symbol":p,"bid":99,"ask":100} for p in ("BTC-USD","ETH-USD","SOL-USD")]}]
+        self.assertEqual(report(c,select_account=lambda accounts:1),(False,3))
+    def test_invalid_account_choice_fails_closed(self):
+        c=Mock()
+        c.get.return_value={"results":[{"status":"active","buying_power":"20","buying_power_currency":"USD"}]*2}
+        for index in (None,-1,2,True,"1"):
+            with self.assertRaisesRegex(ValueError,"cancelled or invalid"):
+                report(c,select_account=lambda accounts:index)
+        self.assertTrue(all(call.args==(ACCOUNTS,) for call in c.get.call_args_list))
+    def test_local_account_menu_masks_identifiers_and_amounts(self):
+        accounts=[{"account_number":"SECRET1234","buying_power":"34.56"},
+                  {"account_number":"SECRET5678","buying_power":"0"}]
+        with patch("builtins.input",return_value="2"), patch("builtins.print") as output:
+            self.assertEqual(select_local_account(accounts),1)
+            lines=str(output.call_args_list)
+            self.assertIn("1234",lines)
+            self.assertIn("5678",lines)
+            self.assertNotIn("SECRET",lines)
+            self.assertNotIn("34.56",lines)
+        with patch("builtins.input",return_value=""), patch("builtins.print"):
+            with self.assertRaisesRegex(ValueError,"cancelled or invalid"):
+                select_local_account(accounts)
     def test_order_endpoint_blocked(self):
         signer,opener=Mock(),Mock()
         c=ReadOnlyClient("fake",signer,opener)
