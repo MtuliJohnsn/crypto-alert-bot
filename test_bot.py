@@ -1,6 +1,7 @@
 import unittest
 import json
 import os
+from urllib.error import HTTPError
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -115,6 +116,48 @@ class CloudTests(unittest.TestCase):
     def test_missing_phone_topic_does_not_report_test_success(self):
         with patch.dict(os.environ,{"NTFY_TOPIC":""}), patch("sys.argv",["bot.py","--test-notification"]):
             with self.assertRaises(SystemExit): bot.main()
+    def test_rate_limit_persists_retry_after_and_no_immediate_retry(self):
+        error=HTTPError("https://ntfy.sh/secret-topic",429,"rate limit",{"Retry-After":"1800"},None)
+        with tempfile.TemporaryDirectory() as d,patch("bot.STATE",Path(d)/"state.json"),patch("bot.time.time",return_value=1000),patch("bot.notify",side_effect=error) as n:
+            s=bot.new_state();bot.enqueue(s,"PAPER BUY","Test")
+            bot.save_state(s)
+            bot.deliver(s)
+            s=bot.load_state()
+            self.assertEqual(s["notify_retry_at"],2800)
+            self.assertEqual(len(s["outbox"]),1)
+            bot.deliver(s)
+            n.assert_called_once()
+    def test_after_cooldown_delayed_message_marked_and_queue_cleared(self):
+        with tempfile.TemporaryDirectory() as d,patch("bot.STATE",Path(d)/"state.json"),patch("bot.time.time",return_value=2000),patch("bot.notify",return_value=True) as n:
+            s=bot.new_state()
+            s["outbox"]=[{"msg":"old paper buy","title":"Test","created_at":1000}]
+            s.update(notify_failures=1,notify_retry_at=1900)
+            bot.deliver(s)
+            self.assertIn("DELAYED / HISTORICAL",n.call_args.args[0])
+            self.assertEqual(bot.load_state()["outbox"],[])
+            self.assertNotIn("notify_retry_at",s)
+    def test_missing_topic_retains_outbox(self):
+        with tempfile.TemporaryDirectory() as d,patch("bot.STATE",Path(d)/"state.json"),patch("bot.notify",return_value=False):
+            s=bot.new_state();bot.enqueue(s,"PAPER SELL","Test")
+            bot.deliver(s)
+            self.assertEqual(len(bot.load_state()["outbox"]),1)
+    def test_buy_sell_messages_include_thresholds(self):
+        s=bot.new_state()
+        with patch("bot.metrics",return_value=dict(price=100,signal=True,rsi=60,volume=2)):
+            bot.process(s,"BTC-USD",[[300,99,101,100,100,10]])
+        with patch("bot.metrics",return_value=dict(price=106,signal=False,rsi=60,volume=1)):
+            bot.process(s,"BTC-USD",[[600,99,106,100,106,10]])
+        self.assertIn("SIMULATED BUY",s["outbox"][0]["msg"])
+        self.assertIn("SIMULATED SELL",s["outbox"][1]["msg"])
+        for item in s["outbox"]:
+            self.assertIn("Take profit: $105.0000",item["msg"])
+            self.assertIn("Stop loss: $98.0000",item["msg"])
+            self.assertIn("No order placed",item["msg"])
+    def test_phone_error_does_not_print_secret_url(self):
+        err=HTTPError("https://ntfy.sh/SECRET",429,"Too Many Requests",{},None)
+        with patch("sys.argv",["bot.py","--test-notification"]),patch("bot.load_state",return_value=bot.new_state()),patch("bot.notify",side_effect=err):
+            with self.assertRaisesRegex(SystemExit,"HTTP 429") as cm: bot.main()
+            self.assertNotIn("SECRET",str(cm.exception))
     def test_estimated_thresholds_include_costs(self):
         self.assertAlmostEqual(bot.net(100,105),.1408,delta=.002)
         self.assertAlmostEqual(bot.net(100,98),-.202,delta=.003)
