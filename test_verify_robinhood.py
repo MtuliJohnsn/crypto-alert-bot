@@ -26,6 +26,23 @@ class VerifyTests(unittest.TestCase):
             self.assertEqual(req.get_method(),"GET")
             self.assertEqual(req.full_url,ORIGIN+path)
             self.assertIsNone(req.data)
+    def test_diagnostics_do_not_disclose_account_data(self):
+        c=Mock()
+        c.get.return_value={"results":[{"account_number":"private-identifier",
+                                        "status":"inactive","buying_power":"12345"}]}
+        progress=[]
+        with self.assertRaisesRegex(ValueError,"Expected exactly one active USD"):
+            report(c,progress.append)
+        self.assertIn("PASS: Account endpoint returned HTTP 200.",progress)
+        self.assertNotIn("private-identifier"," ".join(progress))
+        self.assertNotIn("12345"," ".join(progress))
+        c.get.assert_called_once_with(ACCOUNTS)
+    def test_missing_quote_diagnostic(self):
+        c=Mock()
+        c.get.side_effect=[{"results":[{"status":"active","buying_power":"20","buying_power_currency":"USD"}]},
+                           {"results":[{"symbol":"BTC-USD","bid":99,"ask":100}]}]
+        with self.assertRaisesRegex(ValueError,"Missing requested quotes: ETH-USD, SOL-USD"):
+            report(c)
     def test_order_endpoint_blocked(self):
         signer,opener=Mock(),Mock()
         c=ReadOnlyClient("fake",signer,opener)
