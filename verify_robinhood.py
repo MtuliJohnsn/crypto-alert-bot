@@ -67,7 +67,23 @@ def valid_decimal(value):
 class CheckError(ValueError):
     """Only fixed, non-sensitive diagnostic strings are passed here."""
 
-def report(client, progress=lambda message:None):
+def select_local_account(accounts):
+    print("Multiple active USD accounts. Select one for this read-only check.")
+    print("Account endings are displayed locally; do not share these lines.")
+    for i, account in enumerate(accounts, 1):
+        number = account.get("account_number")
+        masked = "ending " + number[-4:] if isinstance(number,str) and len(number)>4 and number[-4:].isascii() and number[-4:].isalnum() else "ending unavailable"
+        try:
+            enough = "YES" if valid_decimal(account["buying_power"]) >= 20 else "NO"
+        except (KeyError,ValueError,InvalidOperation,TypeError):
+            enough = "UNKNOWN"
+        print(f"  {i}. Account {masked} | Buying power at least $20: {enough}")
+    answer = input("Enter account option number, or press Enter to cancel: ").strip()
+    if answer not in {str(i) for i in range(1,len(accounts)+1)}:
+        raise CheckError("Account selection cancelled or invalid. No account was selected.")
+    return int(answer)-1
+
+def report(client, progress=lambda message:None, select_account=None):
     progress("STEP 3: Requesting authenticated account information.")
     data=client.get(ACCOUNTS)
     progress("PASS: Account endpoint returned HTTP 200.")
@@ -78,10 +94,19 @@ def report(client, progress=lambda message:None):
     progress(f"Account check: {len(accounts)} account record(s), {len(active)} active USD account(s).")
     if data.get("next"):
         raise CheckError("Account response has additional pages; account selection required.")
-    if len(active)!=1:
-        raise CheckError("Expected exactly one active USD crypto account. No account was selected.")
+    if not active:
+        raise CheckError("No active USD crypto account was found. No account was selected.")
+    if len(active)>1:
+        if select_account is None:
+            raise CheckError("Multiple active USD accounts; explicit selection is required.")
+        selected=select_account(active)
+        if type(selected) is not int or not 0<=selected<len(active):
+            raise CheckError("Account selection cancelled or invalid. No account was selected.")
+        progress("PASS: Account explicitly selected for this read-only check.")
+    else:
+        selected=0
     try:
-        enough=valid_decimal(active[0]["buying_power"])>=20
+        enough=valid_decimal(active[selected]["buying_power"])>=20
     except (KeyError,ValueError,InvalidOperation,TypeError):
         raise CheckError("Buying-power field missing or invalid.") from None
     progress("PASS: Active USD account and buying-power field validated.")
@@ -122,11 +147,11 @@ def main():
             raise CheckError("API key format appears invalid or truncated. Use the full API key.")
         print("STEP 2: API key present (not displayed).")
         client=ReadOnlyClient(api_key,lambda msg:keypair.sign(msg).signature)
-        enough,count=report(client,print)
+        enough,count=report(client,print,select_local_account)
         print("PASS: Robinhood API authentication and active USD account.")
         print(f"PASS: {count}/3 BTC, ETH, SOL bid/ask quotes returned.")
         print("Buying power of at least $20:", "YES" if enough else "NO")
-        print("No orders placed. No credentials or account identifiers printed.")
+        print("No orders placed. No credentials or full account identifiers printed. Account choice was not saved.")
         return 0
     except CheckError as e:
         print("FAIL:",str(e),"No orders placed.")
@@ -134,7 +159,7 @@ def main():
         print("FAIL: HTTP",e.code,"Check API permissions, matched public/private key, and Windows system time.")
     except ModuleNotFoundError:
         print("FAIL: Install PyNaCl with python -m pip install pynacl")
-    except (OSError,ValueError,TypeError,KeyError,InvalidOperation,RuntimeError,subprocess.SubprocessError,getpass.GetPassWarning,URLError) as e:
+    except (EOFError,OSError,ValueError,TypeError,KeyError,InvalidOperation,RuntimeError,subprocess.SubprocessError,getpass.GetPassWarning,URLError) as e:
         print("FAIL:",type(e).__name__,"Check key file, Python, network and account eligibility. No orders placed.")
     return 1
 
