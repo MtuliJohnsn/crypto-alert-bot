@@ -1,6 +1,6 @@
 # Cloud paper trading — simulation only
 
-The cloud bot requires no Robinhood API key or private signing key. The Windows-local verifier is a separate read-only utility. Authentication and buying power were verified locally, but crossed Robinhood v2 quotes failed market-price validation. The verifier intentionally continues to reject them; no automatic live order path exists.
+The cloud bot requires no Robinhood API key or private signing key. The Windows-local verifier is a separate read-only utility. Authentication and buying power were verified locally, but crossed Robinhood v2 quotes failed market-price validation. The updated verifier uses the documented v2 estimated-price endpoint with a small hypothetical quantity, derived from an indicative ask and the pair's size increment. The raw bid/ask is never substituted for an execution price, and crossed estimates, inconsistent fees, stale quotes, unsupported sizes, and costs above $5 are rejected. This is GET-only, not an order preview or a live order. The estimate endpoint has not yet been validated using the Windows-local signing key. No automatic live order path exists.
 
 ## Settings and safety
 - $20 virtual starting capital, $5 total virtual outlay per position including estimated entry fee; maximum two simultaneous positions and $10 combined initial cost.
