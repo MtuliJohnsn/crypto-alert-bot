@@ -72,3 +72,29 @@ class CoinbaseTests(unittest.TestCase):
                 p.write_text(json.dumps(obj))
                 with self.assertRaises(Rejected) as e:load_credentials(p)
                 self.assertNotIn("SECRET",str(e.exception))
+
+    def test_product_tradability_query_only_on_wire(self):
+        opener=Mock()
+        opener.open.return_value=resp(self.product)
+        signer=Mock(return_value="fake")
+        PreviewClient(signer,opener).product("BTC-USD")
+        signer.assert_called_once_with("GET",PRODUCTS["BTC-USD"])
+        self.assertEqual(opener.open.call_args.args[0].full_url,
+            "https://api.coinbase.com"+PRODUCTS["BTC-USD"]+"?get_tradability_status=true")
+
+    def test_missing_view_only_is_blocked(self):
+        del self.product["view_only"]
+        with self.assertRaisesRegex(Rejected,"view_only missing"):
+            make_plan("BTC-USD",self.product,self.ticker,self.now)
+
+    def test_preview_codes_without_raw_message(self):
+        item=dict(self.sample(),errs=["PREVIEW_INSUFFICIENT_FUND","secret token"],message="secret token")
+        with self.assertRaisesRegex(Rejected,"PREVIEW_INSUFFICIENT_FUND") as err:
+            validate_preview(self.plan,item)
+        self.assertNotIn("secret",str(err.exception))
+
+    def test_missing_fee_has_specific_reason(self):
+        item=self.sample()
+        del item["commission_total"]
+        with self.assertRaisesRegex(Rejected,"missing commission_total"):
+            validate_preview(self.plan,item)
