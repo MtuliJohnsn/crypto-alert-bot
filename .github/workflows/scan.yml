@@ -1,6 +1,11 @@
-name: Crypto research scan
+name: Crypto paper trading scan
 on:
   workflow_dispatch:
+    inputs:
+      notification_test:
+        description: Send only a phone test notification
+        type: boolean
+        default: false
   schedule:
     - cron: '2-59/5 * * * *'
 permissions:
@@ -10,23 +15,36 @@ concurrency:
   cancel-in-progress: false
 jobs:
   scan:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 5
+    env:
+      TRADING_MODE: simulation
+      PAUSE_ENTRIES: ${{ vars.PAUSE_ENTRIES }}
     steps:
       - uses: actions/checkout@v4
-      - name: Run read-only market scan
+      - name: Run offline simulation tests
+        run: python3 -m unittest discover -v
+      - name: Send phone test only
+        if: github.event_name == 'workflow_dispatch' && inputs.notification_test
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python3 bot.py --test-notification
+      - name: Run public-data paper scan
+        id: paper_scan
+        if: github.event_name != 'workflow_dispatch' || !inputs.notification_test
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: python3 bot.py --once
-      - name: Save simulation state even if scan failed
-        if: always()
+      - name: Persist virtual state even if market scan failed
+        if: always() && steps.paper_scan.outcome != 'skipped' && steps.paper_scan.outcome != ''
         run: |
           if [ -f state.json ]; then
             git config user.name "crypto-alert-bot"
             git config user.email "crypto-alert-bot@users.noreply.github.com"
-            git add state.json
+            git add -- state.json
             if ! git diff --cached --quiet; then
               git commit -m "Update simulated alert state"
-              git push
+              git push origin HEAD:main
             fi
           fi
