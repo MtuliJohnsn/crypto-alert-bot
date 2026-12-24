@@ -83,7 +83,9 @@ def select_local_account(accounts):
         raise CheckError("Account selection cancelled or invalid. No account was selected.")
     return int(answer)-1
 
-def report(client, progress=lambda message:None, select_account=None):
+def report(client, progress=lambda message:None, select_account=None, quote_attempts=1, pause=time.sleep):
+    if type(quote_attempts) is not int or not 1<=quote_attempts<=3:
+        raise CheckError("Quote attempts must be between 1 and 3.")
     progress("STEP 3: Requesting authenticated account information.")
     data=client.get(ACCOUNTS)
     progress("PASS: Account endpoint returned HTTP 200.")
@@ -111,8 +113,20 @@ def report(client, progress=lambda message:None, select_account=None):
         raise CheckError("Buying-power field missing or invalid.") from None
     progress("PASS: Active USD account and buying-power field validated.")
     progress("STEP 4: Requesting BTC, ETH and SOL bid/ask quotes.")
-    data=client.get(QUOTES)
-    progress("PASS: Quotes endpoint returned HTTP 200.")
+    for attempt in range(1, quote_attempts+1):
+        data=client.get(QUOTES)
+        progress(f"PASS: Quotes endpoint returned HTTP 200 (attempt {attempt}/{quote_attempts}).")
+        try:
+            count=check_quotes(data,progress)
+            return enough,count
+        except CheckError as error:
+            if attempt==quote_attempts:
+                raise
+            progress(f"RETRY: {error} Retrying read-only quotes in 2 seconds.")
+            pause(2)
+    raise CheckError("Quote validation did not complete.")
+
+def check_quotes(data,progress=lambda message:None):
     rows=data.get("results") if isinstance(data,dict) else None
     if not isinstance(rows,list) or not all(isinstance(q,dict) for q in rows):
         raise CheckError("Quote response did not contain the expected results list.")
@@ -122,13 +136,41 @@ def report(client, progress=lambda message:None, select_account=None):
         raise CheckError("Missing requested quotes: "+", ".join(missing))
     if len(rows)!=len(PAIRS) or present!=set(PAIRS):
         raise CheckError("Unexpected or duplicate quote results.")
-    try:
-        for q in rows:
-            bid,ask=valid_decimal(q["bid"]),valid_decimal(q["ask"])
-            if not 0<bid<=ask: raise ValueError("invalid price")
-    except (KeyError,ValueError,InvalidOperation,TypeError):
-        raise CheckError("One or more quote bid/ask fields are missing, invalid or crossed.") from None
-    return enough, len(rows)
+    failures=[]
+    for q in rows:
+        symbol=q["symbol"]  # already checked against the fixed allowlist
+        problems=[]
+        values={}
+        for side in ("bid","ask"):
+            if side not in q:
+                problems.append(f"{side} missing")
+                continue
+            if q[side] is None:
+                problems.append(f"{side} is null")
+                continue
+            try:
+                value=valid_decimal(q[side])
+                if value<=0:
+                    problems.append(f"{side} not positive")
+                else:
+                    values[side]=value
+            except (ValueError,InvalidOperation,TypeError):
+                problems.append(f"{side} is not a finite numeric price")
+        if "bid" in values and "ask" in values and values["bid"]>values["ask"]:
+            problems.append("crossed quote (bid exceeds ask)")
+        if problems:
+            if ("bid" not in q or "ask" not in q) and (
+                "bid_inclusive_of_sell_spread" in q or "ask_inclusive_of_buy_spread" in q):
+                problems.append("legacy spread-inclusive field(s) present; v2 fields required")
+            detail=f"{symbol}: "+", ".join(problems)
+            progress("QUOTE INVALID: "+detail)
+            failures.append(detail)
+        else:
+            progress(f"PASS: {symbol} valid bid/ask.")
+    if failures:
+        raise CheckError("; ".join(failures))
+    return len(rows)
+
 
 def main():
     try:
@@ -147,7 +189,7 @@ def main():
             raise CheckError("API key format appears invalid or truncated. Use the full API key.")
         print("STEP 2: API key present (not displayed).")
         client=ReadOnlyClient(api_key,lambda msg:keypair.sign(msg).signature)
-        enough,count=report(client,print,select_local_account)
+        enough,count=report(client,print,select_local_account,quote_attempts=3)
         print("PASS: Robinhood API authentication and active USD account.")
         print(f"PASS: {count}/3 BTC, ETH, SOL bid/ask quotes returned.")
         print("Buying power of at least $20:", "YES" if enough else "NO")
