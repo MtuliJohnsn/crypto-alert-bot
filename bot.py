@@ -10,6 +10,7 @@ import secrets
 import sys
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from statistics import mean
 from urllib.request import Request, build_opener, HTTPRedirectHandler
@@ -144,6 +145,12 @@ def validate_state(s):
     for item in s["outbox"]:
         if not isinstance(item,dict) or not isinstance(item.get("msg"),str) or not isinstance(item.get("title"),str):
             raise ValueError("invalid notification item")
+        if "created_at" in item and (not numeric(item["created_at"]) or item["created_at"]<0):
+            raise ValueError("invalid notification time")
+    if "notify_retry_at" in s and (not numeric(s["notify_retry_at"]) or s["notify_retry_at"]<0):
+        raise ValueError("invalid notification retry time")
+    if "notify_failures" in s and (type(s["notify_failures"]) is not int or not 0<=s["notify_failures"]<=20):
+        raise ValueError("invalid notification retry counter")
     if "gross_daily_loss" in s and (not numeric(s["gross_daily_loss"]) or s["gross_daily_loss"]<0):
         raise ValueError("invalid daily loss counter")
     if "risk_day" in s and not isinstance(s["risk_day"],str):
@@ -168,20 +175,62 @@ def notify(message, title="Crypto research alert"):
     return True
 
 def enqueue(s, msg, title):
-    s["outbox"].append({"msg":msg,"title":title})
+    s["outbox"].append({"msg":msg,"title":title,"created_at":time.time()})
+
+def retry_seconds(error, failures, now):
+    # Respect any service-provided Retry-After; never retry in a tight loop.
+    code=error.code if isinstance(error,HTTPError) else None
+    base=900 if code==429 else 300
+    delay=min(21600,base*2**min(failures-1,6))
+    if isinstance(error,HTTPError) and error.headers:
+        value=error.headers.get("Retry-After","")
+        try:
+            if not value.isascii() or not value.isdigit():
+                date=parsedate_to_datetime(value)
+                if date.tzinfo is None:
+                    date=date.replace(tzinfo=timezone.utc)
+                seconds=math.ceil(date.timestamp()-now)
+            else:
+                seconds=int(value)
+            if 0<=seconds<=315360000:
+                delay=max(delay,seconds)
+        except (AttributeError,ValueError,TypeError,OverflowError):
+            pass
+    return delay
+
+def notification_failure(s,error,now):
+    s["notify_failures"]=min(20,s.get("notify_failures",0)+1)
+    delay=retry_seconds(error,s["notify_failures"],now)
+    s["notify_retry_at"]=now+delay
+    code=f"HTTP {error.code}" if isinstance(error,HTTPError) else type(error).__name__
+    print(f"Phone alert deferred ({code}); retry in at least {delay} seconds. Queued alerts retained.",flush=True)
+    save_state(s)
 
 def deliver(s):
-    # Bound notification work so delayed messages cannot exhaust a cloud run.
-    for _ in range(min(5,len(s["outbox"]))):
+    if not s["outbox"]: return
+    if time.time()<s.get("notify_retry_at",0):
+        print("Phone notification cooldown active; pending messages retained.",flush=True)
+        return
+    # One bounded batch per scan; no immediate retries. A delayed alert is historical.
+    for _ in range(min(3,len(s["outbox"]))):
         item=s["outbox"][0]
+        age=time.time()-item.get("created_at",0)
+        msg=item["msg"]
+        if "created_at" not in item or age>600:
+            msg="DELAYED / HISTORICAL PAPER ALERT - not a current trading signal.\n"+msg
         try:
-            notify(item["msg"],item["title"])
+            if not notify(msg,item["title"]):
+                notification_failure(s,RuntimeError("Notification topic not configured"),time.time())
+                return
         except Exception as e:
-            print("Notification failed:",type(e).__name__,"(will retry)")
+            notification_failure(s,e,time.time())
             return
-        print(item["msg"],flush=True)
+        print(msg,flush=True)
         s["outbox"].pop(0)
+        s.pop("notify_retry_at",None)
+        s.pop("notify_failures",None)
         save_state(s)
+
 
 def process(s,pair,rows,decision_time=None):
     stamp=rows[-1][0]
@@ -203,7 +252,7 @@ def process(s,pair,rows,decision_time=None):
             s["realized"]+=pnl
             record_exit(s,pnl,decision_time)
             del s["positions"][pair]
-            enqueue(s,f"{pair} | SIMULATED EXIT ({reason})\n{utc(stamp+300)}\nObserved candle close: ${p:,.4f}\nOriginal reference: ${pos['entry']:,.4f}\nEstimated net P/L: {pnl:+.2f} USD\nCoinbase public data; not a Robinhood fill. No order placed.","Crypto exit watch")
+            enqueue(s,f"{pair} | SIMULATED SELL ({reason})\n{utc(stamp+300)}\nObserved exit reference: ${p:,.4f}\nPaper entry: ${pos['entry']:,.4f}\nTake profit: ${pos['target']:,.4f} (+{TARGET:.0%})\nStop loss: ${pos['stop']:,.4f} (-{STOP:.0%})\nEstimated net P/L: {pnl:+.2f} USD\nCoinbase public data; not a Robinhood fill. No order placed.",f"PAPER SELL | {pair}")
         return
     # Never open a new hypothetical position on a missed/stale candle.
     if decision_time-(stamp+300)>300:
@@ -220,7 +269,7 @@ def process(s,pair,rows,decision_time=None):
         return
     s["cash"]-=SIZE
     s["positions"][pair]={"entry":p,"target":target,"stop":stop,"qty":quantity(p),"time":stamp+300,"cost":SIZE}
-    enqueue(s,f"{pair} | HYPOTHETICAL ENTRY WATCH\n{utc(stamp+300)} | Coinbase 5m closed candle\nReference: ${p:,.4f}\nTarget: ${target:,.4f} (+{TARGET:.0%})\nStop threshold: ${stop:,.4f} (-{STOP:.0%})\n$5 simulated total outlay; net target P/L {gain:+.2f}, net stop P/L {loss:+.2f} USD\nEMA9 > EMA21, RSI {m['rsi']:.1f}, volume {m['volume']:.2f}x, 20-bar breakout. Unvalidated rule. Verify Robinhood quote and costs. No order placed.","Crypto entry watch")
+    enqueue(s,f"{pair} | SIMULATED BUY\n{utc(stamp+300)} | Coinbase 5m closed candle\nEntry reference: ${p:,.4f}\nTake profit: ${target:,.4f} (+{TARGET:.0%})\nStop loss: ${stop:,.4f} (-{STOP:.0%})\n$5 simulated total outlay; net target P/L {gain:+.2f}, net stop P/L {loss:+.2f} USD\nEMA9 > EMA21, RSI {m['rsi']:.1f}, volume {m['volume']:.2f}x, 20-bar breakout. Unvalidated rule. Verify Robinhood quote and costs. No order placed.",f"PAPER BUY | {pair}")
 
 def scan():
     # Fail closed if an unsupported live mode is requested.
@@ -261,8 +310,18 @@ def main():
     if args.new_topic:
         print("crypto-"+secrets.token_hex(24)); return
     if args.test_notification:
-        if not notify("Test alert: phone channel configured. No market trade or account connection.","Crypto bot test"):
-            raise SystemExit("Notification test failed: NTFY_TOPIC is missing.")
+        state=load_state()
+        if time.time()<state.get("notify_retry_at",0):
+            raise SystemExit("Notification test deferred: active delivery cooldown.")
+        try:
+            if not notify("TEST ONLY - PAPER BUY example\nEntry: $100.00\nTake profit: $105.00 (+5%)\nStop loss: $98.00 (-2%)\n$5 virtual position. No order placed.","Crypto bot notification test"):
+                raise SystemExit("Notification test failed: NTFY_TOPIC is missing.")
+        except HTTPError as e:
+            wait=retry_seconds(e,1,time.time())
+            raise SystemExit(f"Phone test failed: HTTP {e.code}; retry no sooner than {wait} seconds.") from None
+        except (OSError,ValueError) as e:
+            raise SystemExit(f"Phone test failed: {type(e).__name__}.") from None
+        print("Notification service accepted test message. Confirm receipt on your iPhone.")
         return
     while True:
         started=time.monotonic()
