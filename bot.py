@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only five-minute crypto research alerts. Python 3.10+, standard library."""
 import argparse
+import copy
 import json
 import math
 import os
@@ -11,7 +12,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import mean
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.error import HTTPError
 from risk import allow_entry, record_exit, rollover, DAILY_LOSS_LIMIT
 
 PAIRS = ("BTC-USD", "ETH-USD", "SOL-USD")
@@ -26,21 +28,46 @@ API = "https://api.exchange.coinbase.com"
 def utc(t=None):
     return datetime.fromtimestamp(time.time() if t is None else t, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HTTPError(req.full_url,code,"Redirect blocked",headers,None)
+
 def request(url, data=None, headers=None):
+    # Public candles GET or phone notification POST only; no brokerage access.
+    allowed_public={f"{API}/products/{pair}/candles?granularity=300" for pair in PAIRS}
+    if not ((data is None and url in allowed_public) or
+            (isinstance(data,bytes) and re.fullmatch(r"https://ntfy\.sh/[A-Za-z0-9_-]{20,128}",url))):
+        raise ValueError("Unsupported network request")
     req = Request(url, data=data, headers={"User-Agent": "personal-crypto-alerts/1.0", **(headers or {})})
-    with urlopen(req, timeout=20) as response:
-        return response.read()
+    with build_opener(NoRedirect()).open(req, timeout=12) as response:
+        raw=response.read(1_000_001)
+        if len(raw)>1_000_000:
+            raise ValueError("response too large")
+        return raw
+
+def numeric(value):
+    return type(value) in (int,float) and math.isfinite(value)
 
 def candles(pair, now):
+    if pair not in PAIRS:
+        raise ValueError("unsupported market")
     raw = json.loads(request(f"{API}/products/{pair}/candles?granularity=300"))
-    rows = sorted([r for r in raw if len(r) >= 6 and r[0]+300 <= now], key=lambda r:r[0])
-    rows = rows[-100:]
-    if len(rows) < 60 or now - (rows[-1][0]+300) > 600:
+    if not isinstance(raw,list) or len(raw)>350:
+        raise ValueError("invalid candle response")
+    rows=[]
+    for r in raw:
+        if not isinstance(r,list) or len(r)!=6 or not all(numeric(v) for v in r):
+            raise ValueError("invalid candle fields")
+        t,low,high,op,close,vol=r
+        if t<0 or t%300 or t>now or not 0<low<=min(op,close)<=max(op,close)<=high or vol<0:
+            raise ValueError("invalid candle interval or OHLCV")
+        if t+300<=now:
+            rows.append(r)
+    rows=sorted(rows,key=lambda r:r[0])[-100:]
+    if len(rows)<60 or now-(rows[-1][0]+300)>600:
         raise ValueError("insufficient or stale completed candles")
-    if any(b[0]-a[0] != 300 for a,b in zip(rows,rows[1:])):
+    if any(b[0]-a[0]!=300 for a,b in zip(rows,rows[1:])):
         raise ValueError("missing or duplicate candle interval")
-    if any(not all(math.isfinite(float(v)) for v in r[:6]) or min(r[1:5])<=0 or r[5]<0 for r in rows):
-        raise ValueError("invalid price/volume")
     return rows
 
 def ema(values, period):
@@ -88,10 +115,42 @@ def new_state():
 def load_state():
     if not STATE.exists(): return new_state()
     s=json.loads(STATE.read_text(encoding="utf-8"))
-    if s.get("version")!=1: raise ValueError("unsupported state version")
+    validate_state(s)
     return s
 
+def validate_state(s):
+    if not isinstance(s,dict) or s.get("version")!=1:
+        raise ValueError("unsupported state version")
+    if not numeric(s.get("cash")) or s["cash"]<0 or not numeric(s.get("realized")):
+        raise ValueError("invalid simulation ledger")
+    if type(s.get("closed")) is not int or s["closed"]<0:
+        raise ValueError("invalid simulation count")
+    positions=s.get("positions")
+    if not isinstance(positions,dict) or not set(positions)<=set(PAIRS):
+        raise ValueError("invalid simulation positions")
+    for pos in positions.values():
+        if not isinstance(pos,dict) or not all(numeric(pos.get(k)) for k in ("entry","target","stop","qty","time")):
+            raise ValueError("invalid position data")
+        cost=pos.get("cost",SIZE)
+        if not numeric(cost) or cost!=SIZE or not 0<pos["stop"]<pos["entry"]<pos["target"] or pos["qty"]<=0:
+            raise ValueError("invalid position limits")
+    if not math.isclose(s["cash"]+sum(p.get("cost",SIZE) for p in positions.values()),CAPITAL+s["realized"],abs_tol=1e-6):
+        raise ValueError("simulation ledger mismatch")
+    last=s.get("last_candle")
+    if not isinstance(last,dict) or not set(last)<=set(PAIRS) or any(not numeric(v) or v<0 or v%300 for v in last.values()):
+        raise ValueError("invalid candle checkpoint")
+    if not isinstance(s.get("heartbeat"),str) or not isinstance(s.get("outbox"),list):
+        raise ValueError("invalid notification state")
+    for item in s["outbox"]:
+        if not isinstance(item,dict) or not isinstance(item.get("msg"),str) or not isinstance(item.get("title"),str):
+            raise ValueError("invalid notification item")
+    if "gross_daily_loss" in s and (not numeric(s["gross_daily_loss"]) or s["gross_daily_loss"]<0):
+        raise ValueError("invalid daily loss counter")
+    if "risk_day" in s and not isinstance(s["risk_day"],str):
+        raise ValueError("invalid risk date")
+
 def save_state(s):
+    validate_state(s)
     tmp=STATE.with_suffix(".tmp")
     tmp.write_text(json.dumps(s,indent=2)+"\n",encoding="utf-8")
     tmp.replace(STATE)
@@ -100,18 +159,20 @@ def notify(message, title="Crypto research alert"):
     topic=os.environ.get("NTFY_TOPIC","").strip()
     if not topic:
         print("Phone alerts disabled: set NTFY_TOPIC. Console only.")
-        return
+        return False
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,128}",topic):
         raise ValueError("NTFY_TOPIC must be a random 20-128 character topic")
     # Never print topic or notification endpoint.
     request("https://ntfy.sh/"+topic, message.encode("utf-8"),
             {"Title":title,"Content-Type":"text/plain; charset=utf-8"})
+    return True
 
 def enqueue(s, msg, title):
     s["outbox"].append({"msg":msg,"title":title})
 
 def deliver(s):
-    while s["outbox"]:
+    # Bound notification work so delayed messages cannot exhaust a cloud run.
+    for _ in range(min(5,len(s["outbox"]))):
         item=s["outbox"][0]
         try:
             notify(item["msg"],item["title"])
@@ -122,8 +183,9 @@ def deliver(s):
         s["outbox"].pop(0)
         save_state(s)
 
-def process(s,pair,rows):
+def process(s,pair,rows,decision_time=None):
     stamp=rows[-1][0]
+    decision_time=stamp+300 if decision_time is None else decision_time
     m=metrics(rows)
     p=m["price"]
     print(f"{utc(stamp+300)} {pair}: {p:.4f} RSI {m['rsi']:.1f} volume {m['volume']:.2f}x; {'setup' if m['signal'] else 'watch'}",flush=True)
@@ -139,15 +201,19 @@ def process(s,pair,rows):
             s["cash"]+=value
             s["closed"]+=1
             s["realized"]+=pnl
-            record_exit(s,pnl,stamp+300)
+            record_exit(s,pnl,decision_time)
             del s["positions"][pair]
             enqueue(s,f"{pair} | SIMULATED EXIT ({reason})\n{utc(stamp+300)}\nObserved candle close: ${p:,.4f}\nOriginal reference: ${pos['entry']:,.4f}\nEstimated net P/L: {pnl:+.2f} USD\nCoinbase public data; not a Robinhood fill. No order placed.","Crypto exit watch")
+        return
+    # Never open a new hypothetical position on a missed/stale candle.
+    if decision_time-(stamp+300)>300:
+        print(f"{pair}: delayed candle; new entries skipped")
         return
     if not m["signal"] or s["cash"]+1e-9<SIZE: return
     target,stop=p*(1+TARGET),p*(1-STOP)
     gain,loss=net(p,target),net(p,stop)
     if gain<=0 or loss>=0 or gain/abs(loss)<0.5: return
-    allowed, why = allow_entry(s,pair,SIZE,-loss,stamp+300,
+    allowed, why = allow_entry(s,pair,SIZE,-loss,decision_time,
         lambda pos: pos.get("cost",SIZE)-proceeds(pos["qty"],pos["stop"]))
     if not allowed:
         print(f"{pair}: risk gate blocked simulated entry ({why})")
@@ -167,7 +233,10 @@ def scan():
     for pair in PAIRS:
         try:
             rows=candles(pair,now)
-            process(s,pair,rows)
+            candidate=copy.deepcopy(s)
+            process(candidate,pair,rows,decision_time=now)
+            validate_state(candidate)
+            s=candidate
             ok+=1
         except Exception as e:
             print(f"{pair}: scan skipped ({type(e).__name__})",flush=True)
@@ -176,6 +245,9 @@ def scan():
         s["heartbeat"]=day
         enqueue(s,f"Bot status {utc(now)}: {ok}/3 markets scanned, {len(s['positions'])} simulated open, {s['closed']} closed, simulated cash ${s['cash']:.2f}, realized P/L ${s['realized']:+.2f}. Not continuous monitoring. No orders placed.","Crypto bot status")
     save_state(s)
+    print(f"SIMULATION ONLY: {ok}/3 markets scanned; cash ${s['cash']:.2f}; "
+          f"{len(s['positions'])} open; {s['closed']} closed; realized P/L ${s['realized']:+.2f}.",
+          flush=True)
     deliver(s)
     if not ok: raise RuntimeError("All markets unavailable")
 
@@ -189,7 +261,9 @@ def main():
     if args.new_topic:
         print("crypto-"+secrets.token_hex(24)); return
     if args.test_notification:
-        notify("Test alert: phone channel configured. No market trade or account connection.","Crypto bot test"); return
+        if not notify("Test alert: phone channel configured. No market trade or account connection.","Crypto bot test"):
+            raise SystemExit("Notification test failed: NTFY_TOPIC is missing.")
+        return
     while True:
         started=time.monotonic()
         try: scan()
