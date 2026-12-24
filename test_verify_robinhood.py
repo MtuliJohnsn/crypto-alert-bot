@@ -151,4 +151,56 @@ class VerifyTests(unittest.TestCase):
     def test_pagination_fails_closed(self):
         c=Mock(); c.get.return_value={"results":[{"status":"active","buying_power":"20","buying_power_currency":"USD"}],"next":"page"}
         with self.assertRaises(ValueError): report(c)
+
+class EstimateTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+        self.now=datetime(2026,12,23,tzinfo=timezone.utc)
+        self.account={"results":[{"status":"active","buying_power":"20","buying_power_currency":"USD"}]}
+    def fake_client(self, cross=False, stale=False, over=False):
+        from verify_robinhood import PAIR_PATHS
+        from decimal import Decimal
+        c=Mock()
+        def get(path):
+            if path==ACCOUNTS: return self.account
+            for symbol in PAIRS:
+                if path==PAIR_PATHS[symbol]:
+                    return {"results":[{"symbol":symbol,"quote_code":"USD","is_api_tradable":True,"status":"tradable","asset_increment":"0.001","max_order_size":"100","min_order_amount":"1"}]}
+                if path==SINGLE_QUOTES[symbol]:
+                    return {"results":[{"symbol":symbol,"ask":"100","bid":"101"}]}
+            raise AssertionError(path)
+        def estimate(symbol,side,qty):
+            self.assertEqual(qty,Decimal(".047"))
+            price=Decimal("100") if side=="ask" else Decimal("101" if cross else "99")
+            if over and side=="ask": price=Decimal("120")
+            fee=price*qty*Decimal(".0095")
+            total=price*qty+(fee if side=="ask" else -fee)
+            return {"results":[{"symbol":symbol,"side":side,"quantity":str(qty),"timestamp":"2020-01-01T00:00:00Z" if stale else self.now.isoformat(),side:str(price),"fee_ratio":".0095","est_fee":str(fee),("est_total_cost" if side=="ask" else "est_total_credit"):str(total)}]}
+        c.get.side_effect=get
+        c.estimate.side_effect=estimate
+        return c
+    def test_crossed_indicative_quote_not_used_as_execution_price(self):
+        from verify_robinhood import check_size_estimates
+        c=self.fake_client()
+        self.assertEqual(check_size_estimates(c,clock=lambda:self.now),3)
+        self.assertEqual(c.estimate.call_count,6)
+    def test_invalid_estimates_blocked(self):
+        from verify_robinhood import check_size_estimates
+        for settings in ({"cross":True},{"stale":True},{"over":True}):
+            with self.subTest(settings=settings), self.assertRaisesRegex(ValueError,"verification incomplete"):
+                check_size_estimates(self.fake_client(**settings),clock=lambda:self.now)
+    def test_estimate_requests_are_get_only_and_canonical(self):
+        from decimal import Decimal
+        from verify_robinhood import ESTIMATE_PATH
+        opener=Mock(); opener.open.return_value=response({"results":[]})
+        c=ReadOnlyClient("fake",Mock(return_value=b"signature"),opener)
+        c.estimate("BTC-USD","ask",Decimal(".0001"))
+        req=opener.open.call_args.args[0]
+        self.assertEqual(req.get_method(),"GET")
+        self.assertEqual(req.full_url,ORIGIN+ESTIMATE_PATH+"symbol=BTC-USD&side=ask&quantity=0.0001")
+        self.assertIsNone(req.data)
+        for symbol,side,qty in (("BTC-USD&x","ask",Decimal("1")),("BTC-USD","buy",Decimal("1")),("BTC-USD","ask",Decimal("NaN"))):
+            with self.assertRaises(ValueError): c.estimate(symbol,side,qty)
+        self.assertEqual(opener.open.call_count,1)
+
 if __name__=="__main__": unittest.main()
