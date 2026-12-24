@@ -140,6 +140,23 @@ def preview_message(plan,total,fee):
             f"Estimated total upper cost: ${total:.2f}; entry fee: ${fee:.2f}\n"
             "Actual fills, costs and stop execution may differ.")
 
+def load_credentials(path):
+    try:
+        credentials=json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError,ValueError,UnicodeError):
+        raise Rejected("Key file missing, unreadable or invalid JSON.") from None
+    if not isinstance(credentials,dict):
+        raise Rejected("Key file must be a JSON object.")
+    key=credentials.get("name") or credentials.get("id")
+    secret=credentials.get("privateKey")
+    if not isinstance(key,str) or not key.strip() or any(c.isspace() for c in key):
+        raise Rejected("Key identifier missing or invalid (expected name or id).")
+    if not isinstance(secret,str) or not secret.strip():
+        raise Rejected("Private key missing or invalid.")
+    if not secret.lstrip().startswith(("-----BEGIN EC PRIVATE KEY-----","-----BEGIN PRIVATE KEY-----")):
+        raise Rejected("Key is not an ECDSA PEM candidate. Coinbase App requires ECDSA (ES256).")
+    return key,secret
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--key-file",required=True,type=Path,help="local CDP JSON key file, never commit it")
@@ -147,8 +164,16 @@ def main():
     args=parser.parse_args()
     try:
         from coinbase import jwt_generator
-        credentials=json.loads(args.key_file.read_text(encoding="utf-8"))
-        key,secret=credentials["name"],credentials["privateKey"]
+        key,secret=load_credentials(args.key_file)
+        from cryptography.hazmat.primitives.serialization import load_pem_private_key
+        from cryptography.hazmat.primitives.asymmetric import ec
+        try:
+            parsed=load_pem_private_key(secret.encode(),password=None)
+        except (ValueError,TypeError):
+            raise Rejected("Private key is not valid unencrypted PEM.") from None
+        if not isinstance(parsed,ec.EllipticCurvePrivateKey) or not isinstance(parsed.curve,ec.SECP256R1):
+            raise Rejected("Coinbase App requires an ECDSA P-256 (ES256) private key.")
+        print("PASS: Local key file and ECDSA P-256 format validated; credentials hidden.")
         def signer(method,path):
             return jwt_generator.build_rest_jwt(jwt_generator.format_jwt_uri(method,path),key,secret)
         client=PreviewClient(signer)
@@ -156,6 +181,7 @@ def main():
         for symbol in PAIRS:
             try:
                 product=client.product(symbol)
+                print(f"{symbol}: authenticated product request returned HTTP 200.")
                 ticker=client.ticker(symbol)
                 plan=make_plan(symbol,product,ticker,datetime.now(timezone.utc))
                 total,fee=validate_preview(plan,client.preview(plan))
@@ -168,11 +194,19 @@ def main():
                     except (HTTPError,URLError,OSError,ValueError):
                         print("Phone notification failed; no automatic retry.")
                 passed+=1
-            except (HTTPError,URLError,OSError,ValueError,KeyError,TypeError,InvalidOperation):
+            except HTTPError as e:
+                print(f"{symbol}: HTTP {e.code}; no order placed.")
+            except (Rejected,URLError,OSError,ValueError,KeyError,TypeError,InvalidOperation):
                 print(f"{symbol}: preview unavailable or rejected; no order placed.")
         print(f"{passed}/3 previews validated. No orders placed.")
         return 0 if passed==len(PAIRS) else 1
-    except (OSError,ValueError,KeyError,TypeError,ImportError):
+    except Rejected as e:
+        print("FAIL:",str(e),"No credentials displayed; no orders placed.")
+        return 1
+    except ImportError:
+        print("FAIL: Coinbase SDK not installed. Run python -m pip install --upgrade coinbase-advanced-py.")
+        return 1
+    except (OSError,ValueError,KeyError,TypeError):
         print("Local SDK/key setup failed. No credentials displayed; no orders placed.")
         return 1
 if __name__=="__main__":raise SystemExit(main())
