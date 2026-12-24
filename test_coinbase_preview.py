@@ -52,3 +52,23 @@ class CoinbaseTests(unittest.TestCase):
         msg=preview_message(self.plan,D("4.95"),D(".05"))
         for word in ("PREVIEW ONLY","no order placed","(+5% reference)","(-2% reference)","4.95"):
             self.assertIn(word,msg)
+
+    def test_key_loads_current_id_and_legacy_name_with_bom(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as d:
+            p=Path(d)/"key.json"
+            for field in ("id","name"):
+                p.write_text(json.dumps({field:"mock-key","privateKey":"-----BEGIN EC PRIVATE KEY-----\nmock"}),encoding="utf-8-sig")
+                key,secret=load_credentials(p)
+                self.assertEqual(key,"mock-key")
+                self.assertTrue(secret.startswith("-----BEGIN"))
+    def test_reject_missing_id_or_non_pem_without_printing_secret(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as d:
+            p=Path(d)/"key.json"
+            for obj in ({"privateKey":"SECRET"},{"id":"mock-key","privateKey":"SECRET"}):
+                p.write_text(json.dumps(obj))
+                with self.assertRaises(Rejected) as e:load_credentials(p)
+                self.assertNotIn("SECRET",str(e.exception))
