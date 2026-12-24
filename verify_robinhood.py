@@ -14,7 +14,10 @@ from urllib.parse import urlencode
 ORIGIN = "https://trading.robinhood.com"
 ACCOUNTS = "/api/v2/crypto/trading/accounts/"
 PAIRS = ("BTC-USD","ETH-USD","SOL-USD")
-QUOTES = "/api/v2/crypto/marketdata/best_bid_ask/?" + urlencode([("symbol",p) for p in PAIRS])
+QUOTE_PATH = "/api/v2/crypto/marketdata/best_bid_ask/?"
+QUOTES = QUOTE_PATH + urlencode([("symbol",p) for p in PAIRS])
+SINGLE_QUOTES = {p: QUOTE_PATH + urlencode([("symbol",p)]) for p in PAIRS}
+READ_ONLY_PATHS = frozenset((ACCOUNTS, QUOTES, *SINGLE_QUOTES.values()))
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -45,7 +48,7 @@ class ReadOnlyClient:
         self._key,self._signer,self._clock=key,signer,clock
         self._opener=opener if opener is not None else build_opener(NoRedirect())
     def get(self,path):
-        if path not in (ACCOUNTS,QUOTES):
+        if path not in READ_ONLY_PATHS:
             raise ValueError("Endpoint is not allowlisted")
         timestamp=str(int(self._clock()))
         signature=base64.b64encode(self._signer(f"{self._key}{timestamp}{path}GET".encode())).decode()
@@ -83,7 +86,7 @@ def select_local_account(accounts):
         raise CheckError("Account selection cancelled or invalid. No account was selected.")
     return int(answer)-1
 
-def report(client, progress=lambda message:None, select_account=None, quote_attempts=1, pause=time.sleep):
+def report(client, progress=lambda message:None, select_account=None, quote_attempts=1, pause=time.sleep, individual_fallback=False):
     if type(quote_attempts) is not int or not 1<=quote_attempts<=3:
         raise CheckError("Quote attempts must be between 1 and 3.")
     progress("STEP 3: Requesting authenticated account information.")
@@ -121,20 +124,48 @@ def report(client, progress=lambda message:None, select_account=None, quote_atte
             return enough,count
         except CheckError as error:
             if attempt==quote_attempts:
+                if individual_fallback:
+                    progress("STEP 5: Checking each symbol separately after the bulk quote failed.")
+                    return enough,check_individual_quotes(client,progress)
                 raise
             progress(f"RETRY: {error} Retrying read-only quotes in 2 seconds.")
             pause(2)
     raise CheckError("Quote validation did not complete.")
 
-def check_quotes(data,progress=lambda message:None):
+def check_individual_quotes(client,progress=lambda message:None):
+    valid=[]
+    failures=[]
+    for symbol in PAIRS:
+        try:
+            data=client.get(SINGLE_QUOTES[symbol])
+            check_quotes(data,progress,expected=(symbol,))
+            valid.append(symbol)
+        except CheckError:
+            failures.append(symbol)
+            progress(f"UNAVAILABLE: {symbol} excluded from this quote verification.")
+        except HTTPError as e:
+            failures.append(symbol)
+            progress(f"UNAVAILABLE: {symbol} HTTP {e.code}.")
+        except (URLError,OSError,ValueError,TypeError):
+            failures.append(symbol)
+            progress(f"UNAVAILABLE: {symbol} read-only quote request failed.")
+    progress(f"SUMMARY: {len(valid)}/3 individual quotes validated.")
+    if failures:
+        raise CheckError("Quote verification incomplete. Unavailable: "+", ".join(failures)+
+                         ". Do not use rejected quotes for trading.")
+    return len(valid)
+
+def check_quotes(data,progress=lambda message:None,*,expected=PAIRS):
+    if not expected or any(p not in PAIRS for p in expected):
+        raise CheckError("Unexpected quote verification symbols.")
     rows=data.get("results") if isinstance(data,dict) else None
     if not isinstance(rows,list) or not all(isinstance(q,dict) for q in rows):
         raise CheckError("Quote response did not contain the expected results list.")
     present={q.get("symbol") for q in rows if isinstance(q.get("symbol"),str)}
-    missing=[p for p in PAIRS if p not in present]
+    missing=[p for p in expected if p not in present]
     if missing:
         raise CheckError("Missing requested quotes: "+", ".join(missing))
-    if len(rows)!=len(PAIRS) or present!=set(PAIRS):
+    if len(rows)!=len(expected) or present!=set(expected):
         raise CheckError("Unexpected or duplicate quote results.")
     failures=[]
     for q in rows:
@@ -189,7 +220,7 @@ def main():
             raise CheckError("API key format appears invalid or truncated. Use the full API key.")
         print("STEP 2: API key present (not displayed).")
         client=ReadOnlyClient(api_key,lambda msg:keypair.sign(msg).signature)
-        enough,count=report(client,print,select_local_account,quote_attempts=3)
+        enough,count=report(client,print,select_local_account,individual_fallback=True)
         print("PASS: Robinhood API authentication and active USD account.")
         print(f"PASS: {count}/3 BTC, ETH, SOL bid/ask quotes returned.")
         print("Buying power of at least $20:", "YES" if enough else "NO")
