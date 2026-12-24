@@ -6,7 +6,8 @@ import os
 import subprocess
 import time
 import warnings
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode
@@ -17,7 +18,9 @@ PAIRS = ("BTC-USD","ETH-USD","SOL-USD")
 QUOTE_PATH = "/api/v2/crypto/marketdata/best_bid_ask/?"
 QUOTES = QUOTE_PATH + urlencode([("symbol",p) for p in PAIRS])
 SINGLE_QUOTES = {p: QUOTE_PATH + urlencode([("symbol",p)]) for p in PAIRS}
-READ_ONLY_PATHS = frozenset((ACCOUNTS, QUOTES, *SINGLE_QUOTES.values()))
+PAIR_PATHS = {p: "/api/v2/crypto/trading/trading_pairs/?" + urlencode({"symbol":p}) for p in PAIRS}
+ESTIMATE_PATH = "/api/v2/crypto/trading/estimated_price/?"
+READ_ONLY_PATHS = frozenset((ACCOUNTS, QUOTES, *SINGLE_QUOTES.values(), *PAIR_PATHS.values()))
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -47,9 +50,15 @@ class ReadOnlyClient:
             raise ValueError("Invalid API key")
         self._key,self._signer,self._clock=key,signer,clock
         self._opener=opener if opener is not None else build_opener(NoRedirect())
+    def estimate(self,symbol,side,quantity):
+        if symbol not in PAIRS or side not in ("bid","ask") or not isinstance(quantity,Decimal) or not quantity.is_finite() or not 0<quantity<=10000:
+            raise CheckError("Invalid estimate arguments.")
+        return self._get(ESTIMATE_PATH+urlencode({"symbol":symbol,"side":side,"quantity":format(quantity,"f")}))
     def get(self,path):
         if path not in READ_ONLY_PATHS:
             raise ValueError("Endpoint is not allowlisted")
+        return self._get(path)
+    def _get(self,path):
         timestamp=str(int(self._clock()))
         signature=base64.b64encode(self._signer(f"{self._key}{timestamp}{path}GET".encode())).decode()
         req=Request(ORIGIN+path,method="GET",headers={
@@ -86,7 +95,7 @@ def select_local_account(accounts):
         raise CheckError("Account selection cancelled or invalid. No account was selected.")
     return int(answer)-1
 
-def report(client, progress=lambda message:None, select_account=None, quote_attempts=1, pause=time.sleep, individual_fallback=False):
+def report(client, progress=lambda message:None, select_account=None, quote_attempts=1, pause=time.sleep, individual_fallback=False, size_estimates=False):
     if type(quote_attempts) is not int or not 1<=quote_attempts<=3:
         raise CheckError("Quote attempts must be between 1 and 3.")
     progress("STEP 3: Requesting authenticated account information.")
@@ -115,6 +124,9 @@ def report(client, progress=lambda message:None, select_account=None, quote_atte
     except (KeyError,ValueError,InvalidOperation,TypeError):
         raise CheckError("Buying-power field missing or invalid.") from None
     progress("PASS: Active USD account and buying-power field validated.")
+    if size_estimates:
+        progress("STEP 4: Checking $5-sized hypothetical execution estimates (GET only).")
+        return enough,check_size_estimates(client,progress)
     progress("STEP 4: Requesting BTC, ETH and SOL bid/ask quotes.")
     for attempt in range(1, quote_attempts+1):
         data=client.get(QUOTES)
@@ -131,6 +143,70 @@ def report(client, progress=lambda message:None, select_account=None, quote_atte
             progress(f"RETRY: {error} Retrying read-only quotes in 2 seconds.")
             pause(2)
     raise CheckError("Quote validation did not complete.")
+
+
+def one_row(data,symbol):
+    rows=data.get("results") if isinstance(data,dict) else None
+    if not isinstance(rows,list) or len(rows)!=1 or not isinstance(rows[0],dict) or rows[0].get("symbol")!=symbol or data.get("next"):
+        raise CheckError("Missing, duplicate or unexpected result.")
+    return rows[0]
+
+def estimate_values(row,symbol,side,qty,now):
+    try:
+        if row["symbol"]!=symbol or row["side"]!=side or valid_decimal(row["quantity"])!=qty:
+            raise ValueError("mismatch")
+        ts=datetime.fromisoformat(row["timestamp"].replace("Z","+00:00"))
+        if ts.tzinfo is None or not -5<=(now-ts).total_seconds()<=30:
+            raise ValueError("stale")
+        price=valid_decimal(row[side])
+        fee=valid_decimal(row["est_fee"])
+        ratio=valid_decimal(row["fee_ratio"])
+        total=valid_decimal(row["est_total_cost" if side=="ask" else "est_total_credit"])
+        expected=price*qty+(fee if side=="ask" else -fee)
+        if not (price>0 and total>0 and fee>=0 and 0<=ratio<1 and
+                abs(fee-price*qty*ratio)<=Decimal(".01") and
+                abs(total-expected)<=Decimal(".01")):
+            raise ValueError("inconsistent fees or total")
+        return price,total
+    except (ValueError,InvalidOperation,TypeError,KeyError,AttributeError):
+        raise CheckError("Invalid, stale or inconsistent execution estimate.") from None
+
+def check_size_estimates(client,progress=lambda message:None,clock=lambda:datetime.now(timezone.utc)):
+    good=[]
+    for symbol in PAIRS:
+        try:
+            meta=one_row(client.get(PAIR_PATHS[symbol]),symbol)
+            if meta.get("is_api_tradable") is not True or meta.get("quote_code")!="USD" or meta.get("status")!="tradable":
+                raise CheckError("Pair unavailable for API trading.")
+            step=valid_decimal(meta["asset_increment"])
+            max_size=valid_decimal(meta["max_order_size"])
+            minimum=valid_decimal(meta["min_order_amount"])
+            if not (0<step<=max_size and 0<=minimum<=5):
+                raise CheckError("Invalid or incompatible pair constraints.")
+            # Indicative ask serves ONLY to size a hypothetical GET request.
+            # Never swap a crossed book or use it as an executable price.
+            raw=one_row(client.get(SINGLE_QUOTES[symbol]),symbol)
+            ref=valid_decimal(raw["ask"])
+            if ref<=0:
+                raise CheckError("Invalid sizing reference.")
+            qty=(Decimal("4.75")/ref/step).to_integral_value(rounding=ROUND_DOWN)*step
+            if not 0<qty<max_size or qty*ref<minimum:
+                raise CheckError("Hypothetical quantity outside pair constraints.")
+            ask=one_row(client.estimate(symbol,"ask",qty),symbol)
+            bid=one_row(client.estimate(symbol,"bid",qty),symbol)
+            now=clock()
+            ap,cost=estimate_values(ask,symbol,"ask",qty,now)
+            bp,credit=estimate_values(bid,symbol,"bid",qty,now)
+            if bp>ap or credit>cost or cost>5 or cost<minimum or credit<minimum:
+                raise CheckError("Crossed estimates, size constraint, or $5 cap violation.")
+            progress(f"PASS: {symbol} hypothetical buy cost ${cost:.2f}, immediate sell credit ${credit:.2f}; no orders placed.")
+            good.append(symbol)
+        except (CheckError,ValueError,InvalidOperation,TypeError,KeyError,HTTPError,URLError,OSError):
+            progress(f"UNAVAILABLE: {symbol} execution estimate could not be safely validated.")
+    progress(f"SUMMARY: {len(good)}/3 size-specific estimates validated.")
+    if len(good)!=len(PAIRS):
+        raise CheckError("Execution estimate verification incomplete; rejected pairs are not safe to use.")
+    return len(good)
 
 def check_individual_quotes(client,progress=lambda message:None):
     valid=[]
@@ -220,9 +296,9 @@ def main():
             raise CheckError("API key format appears invalid or truncated. Use the full API key.")
         print("STEP 2: API key present (not displayed).")
         client=ReadOnlyClient(api_key,lambda msg:keypair.sign(msg).signature)
-        enough,count=report(client,print,select_local_account,individual_fallback=True)
+        enough,count=report(client,print,select_local_account,size_estimates=True)
         print("PASS: Robinhood API authentication and active USD account.")
-        print(f"PASS: {count}/3 BTC, ETH, SOL bid/ask quotes returned.")
+        print(f"PASS: {count}/3 BTC, ETH, SOL size-specific buy/sell estimates validated.")
         print("Buying power of at least $20:", "YES" if enough else "NO")
         print("No orders placed. No credentials or full account identifiers printed. Account choice was not saved.")
         return 0
