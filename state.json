@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "cash": 20.0,
+  "positions": {},
+  "last_candle": {
+    "BTC-USD": 1798080300,
+    "ETH-USD": 1798080300,
+    "SOL-USD": 1798080300
+  },
+  "closed": 0,
+  "realized": 0.0,
+  "heartbeat": "2026-12-24",
+  "outbox": []
+}
