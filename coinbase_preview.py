@@ -10,6 +10,7 @@ from urllib.error import HTTPError, URLError
 from pathlib import Path
 import argparse
 import json
+import re
 
 CAPITAL=D("20")
 MAX_TRADE=D("5")
@@ -51,8 +52,13 @@ class Plan:
 def make_plan(symbol,product,ticker,now):
     if symbol not in PAIRS or product.get("product_id")!=symbol or product.get("product_type")!="SPOT":
         raise Rejected("unsupported or non-spot product")
-    if product.get("status")!="online" or any(product.get(k) is not False for k in ("trading_disabled","cancel_only","view_only")):
-        raise Rejected("product unavailable")
+    if product.get("status") not in ("online","ONLINE"):
+        raise Rejected("product status missing or offline")
+    for field in ("trading_disabled","cancel_only","view_only"):
+        if product.get(field) is True:
+            raise Rejected(field+" is enabled")
+        if product.get(field) is not False:
+            raise Rejected(field+" missing or invalid")
     if product.get("auction_mode") or product.get("post_only"):
         raise Rejected("unsupported market state")
     try:
@@ -77,12 +83,24 @@ def make_plan(symbol,product,ticker,now):
         if isinstance(e,Rejected):raise
         raise Rejected("missing or invalid market fields") from None
 
+def codes(values):
+    # Never echo arbitrary response messages, identifiers or request details.
+    if not isinstance(values,list) or not values:
+        return "missing or invalid code list"
+    return ", ".join(v if isinstance(v,str) and re.fullmatch(
+        r"(?:PREVIEW_[A-Z0-9_]{1,85}|INSUFFICIENT_FUND[S]?|UNKNOWN)",v)
+        else "unrecognized code" for v in values[:4])
+
 def validate_preview(plan,response):
-    if not isinstance(response,dict) or response.get("errs")!=[]:
-        raise Rejected("broker preview errors or missing success fields")
+    if not isinstance(response,dict):
+        raise Rejected("invalid response structure")
+    if response.get("errs")!=[]:
+        raise Rejected("errs "+codes(response.get("errs")))
     if response.get("warning") not in ([],["UNKNOWN"]):
-        raise Rejected("broker preview warning or missing warning field")
+        raise Rejected("warning "+codes(response.get("warning")))
     try:
+        for field in ("order_total","commission_total","base_size","quote_size","best_bid","best_ask"):
+            if field not in response:raise Rejected("missing "+field)
         total=decimal(response["order_total"]);fee=decimal(response["commission_total"],True)
         base=decimal(response["base_size"]);q=decimal(response["quote_size"])
         bid,ask=decimal(response["best_bid"]),decimal(response["best_ask"])
@@ -122,7 +140,8 @@ class PreviewClient:
                 raise Rejected("invalid plan")
             headers["Content-Type"]="application/json"
             payload=json.dumps(plan.body()).encode()
-        req=Request(host+path,data=payload,headers=headers,method=method)
+        query="?get_tradability_status=true" if private else ""
+        req=Request(host+path+query,data=payload,headers=headers,method=method)
         with self.opener.open(req,timeout=15) as res:
             if res.status!=200:raise Rejected("unexpected HTTP status")
             raw=res.read(1_000_001)
@@ -180,11 +199,18 @@ def main():
         passed=0
         for symbol in PAIRS:
             try:
+                stage="product"
                 product=client.product(symbol)
+                if not isinstance(product,dict):raise Rejected("invalid product response")
                 print(f"{symbol}: authenticated product request returned HTTP 200.")
+                stage="public ticker"
                 ticker=client.ticker(symbol)
+                stage="local market checks"
                 plan=make_plan(symbol,product,ticker,datetime.now(timezone.utc))
-                total,fee=validate_preview(plan,client.preview(plan))
+                stage="Coinbase preview request"
+                result=client.preview(plan)
+                stage="preview response checks"
+                total,fee=validate_preview(plan,result)
                 message=preview_message(plan,total,fee)
                 print(message)
                 if args.notify:
@@ -194,10 +220,12 @@ def main():
                     except (HTTPError,URLError,OSError,ValueError):
                         print("Phone notification failed; no automatic retry.")
                 passed+=1
+            except Rejected as e:
+                print(f"{symbol}: {stage} failed - {e}. No order placed.")
             except HTTPError as e:
-                print(f"{symbol}: HTTP {e.code}; no order placed.")
-            except (Rejected,URLError,OSError,ValueError,KeyError,TypeError,InvalidOperation):
-                print(f"{symbol}: preview unavailable or rejected; no order placed.")
+                print(f"{symbol}: {stage} HTTP {e.code}; no order placed.")
+            except (URLError,OSError,ValueError,KeyError,TypeError,InvalidOperation) as e:
+                print(f"{symbol}: {stage} failed - {type(e).__name__}; no order placed.")
         print(f"{passed}/3 previews validated. No orders placed.")
         return 0 if passed==len(PAIRS) else 1
     except Rejected as e:
