@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request
-from verify_robinhood import ReadOnlyClient, ACCOUNTS, QUOTES, ORIGIN, report, NoRedirect, select_local_account
+from verify_robinhood import ReadOnlyClient, ACCOUNTS, QUOTES, ORIGIN, report, NoRedirect, select_local_account, check_quotes
 
 class Response(io.BytesIO):
     status=200
@@ -76,6 +76,34 @@ class VerifyTests(unittest.TestCase):
         with patch("builtins.input",return_value=""), patch("builtins.print"):
             with self.assertRaisesRegex(ValueError,"cancelled or invalid"):
                 select_local_account(accounts)
+    def test_quote_diagnostic_distinguishes_missing_null_crossed(self):
+        rows=[{"symbol":"BTC-USD","bid_inclusive_of_sell_spread":99,"ask":101},
+              {"symbol":"ETH-USD","bid":None,"ask":"secret-value"},
+              {"symbol":"SOL-USD","bid":101,"ask":100}]
+        progress=[]
+        with self.assertRaisesRegex(ValueError,"BTC-USD: bid missing") as cm:
+            check_quotes({"results":rows},progress.append)
+        self.assertIn("legacy spread-inclusive",str(cm.exception))
+        self.assertIn("ETH-USD: bid is null, ask is not a finite numeric price",str(cm.exception))
+        self.assertIn("SOL-USD: crossed quote",str(cm.exception))
+        self.assertNotIn("secret-value",str(cm.exception)+" ".join(progress))
+    def test_quote_retry_recovers_only_with_valid_prices(self):
+        c=Mock(); pause=Mock()
+        good=[{"symbol":p,"bid":99,"ask":100} for p in ("BTC-USD","ETH-USD","SOL-USD")]
+        bad=[dict(q) for q in good]; bad[0]["ask"]=0
+        c.get.side_effect=[{"results":[{"status":"active","buying_power":"20","buying_power_currency":"USD"}]},
+                           {"results":bad},{"results":good}]
+        self.assertEqual(report(c,quote_attempts=3,pause=pause),(True,3))
+        self.assertEqual([x.args[0] for x in c.get.call_args_list],[ACCOUNTS,QUOTES,QUOTES])
+        pause.assert_called_once_with(2)
+    def test_quote_retry_stops_after_three_failures(self):
+        c=Mock(); pause=Mock()
+        bad={"results":[{"symbol":p,"bid":101,"ask":100} for p in ("BTC-USD","ETH-USD","SOL-USD")]}
+        c.get.side_effect=[{"results":[{"status":"active","buying_power":"20","buying_power_currency":"USD"}]}]+[bad]*3
+        with self.assertRaisesRegex(ValueError,"crossed quote"):
+            report(c,quote_attempts=3,pause=pause)
+        self.assertEqual([x.args[0] for x in c.get.call_args_list],[ACCOUNTS,QUOTES,QUOTES,QUOTES])
+        self.assertEqual(pause.call_count,2)
     def test_order_endpoint_blocked(self):
         signer,opener=Mock(),Mock()
         c=ReadOnlyClient("fake",signer,opener)
