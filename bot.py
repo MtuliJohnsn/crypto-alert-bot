@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from statistics import mean
 from urllib.request import Request, urlopen
+from risk import allow_entry, record_exit, rollover, DAILY_LOSS_LIMIT
 
 PAIRS = ("BTC-USD", "ETH-USD", "SOL-USD")
 CAPITAL, SIZE = 20.0, 5.0
@@ -138,6 +139,7 @@ def process(s,pair,rows):
             s["cash"]+=value
             s["closed"]+=1
             s["realized"]+=pnl
+            record_exit(s,pnl,stamp+300)
             del s["positions"][pair]
             enqueue(s,f"{pair} | SIMULATED EXIT ({reason})\n{utc(stamp+300)}\nObserved candle close: ${p:,.4f}\nOriginal reference: ${pos['entry']:,.4f}\nEstimated net P/L: {pnl:+.2f} USD\nCoinbase public data; not a Robinhood fill. No order placed.","Crypto exit watch")
         return
@@ -145,13 +147,22 @@ def process(s,pair,rows):
     target,stop=p*(1+TARGET),p*(1-STOP)
     gain,loss=net(p,target),net(p,stop)
     if gain<=0 or loss>=0 or gain/abs(loss)<0.5: return
+    allowed, why = allow_entry(s,pair,SIZE,-loss,stamp+300,
+        lambda pos: pos.get("cost",SIZE)-proceeds(pos["qty"],pos["stop"]))
+    if not allowed:
+        print(f"{pair}: risk gate blocked simulated entry ({why})")
+        return
     s["cash"]-=SIZE
-    s["positions"][pair]={"entry":p,"target":target,"stop":stop,"qty":quantity(p),"time":stamp+300}
+    s["positions"][pair]={"entry":p,"target":target,"stop":stop,"qty":quantity(p),"time":stamp+300,"cost":SIZE}
     enqueue(s,f"{pair} | HYPOTHETICAL ENTRY WATCH\n{utc(stamp+300)} | Coinbase 5m closed candle\nReference: ${p:,.4f}\nTarget: ${target:,.4f} (+{TARGET:.0%})\nStop threshold: ${stop:,.4f} (-{STOP:.0%})\n$5 simulated total outlay; net target P/L {gain:+.2f}, net stop P/L {loss:+.2f} USD\nEMA9 > EMA21, RSI {m['rsi']:.1f}, volume {m['volume']:.2f}x, 20-bar breakout. Unvalidated rule. Verify Robinhood quote and costs. No order placed.","Crypto entry watch")
 
 def scan():
+    # Fail closed if an unsupported live mode is requested.
+    if os.getenv("TRADING_MODE","simulation").strip().lower() != "simulation":
+        raise RuntimeError("Only simulation mode is implemented")
     s=load_state()
     now=time.time()
+    rollover(s,now)
     ok=0
     for pair in PAIRS:
         try:
@@ -190,3 +201,4 @@ def main():
 if __name__=="__main__":
     try: main()
     except KeyboardInterrupt: print("\nStopped.")
+
