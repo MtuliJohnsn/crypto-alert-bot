@@ -3,14 +3,14 @@
   "cash": 20.0,
   "positions": {},
   "last_candle": {
-    "BTC-USD": 1798148100,
-    "ETH-USD": 1798148100,
-    "SOL-USD": 1798148100
+    "BTC-USD": 1798163400,
+    "ETH-USD": 1798163400,
+    "SOL-USD": 1798163400
   },
   "closed": 0,
   "realized": 0.0,
-  "heartbeat": "2026-12-24",
+  "heartbeat": "2026-12-25",
   "outbox": [],
-  "risk_day": "2026-12-24",
+  "risk_day": "2026-12-25",
   "gross_daily_loss": 0.0
 }
