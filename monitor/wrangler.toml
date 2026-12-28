@@ -1,0 +1,15 @@
+name = "crypto-paper-health-monitor"
+main = "worker.mjs"
+compatibility_date = "2026-12-23"
+workers_dev = true
+
+[triggers]
+crons = ["* * * * *"]
+
+[[durable_objects.bindings]]
+name = "HEALTH"
+class_name = "MarketHealth"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MarketHealth"]
